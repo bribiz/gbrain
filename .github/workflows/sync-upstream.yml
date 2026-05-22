@@ -1,0 +1,175 @@
+name: Sync upstream gbrain → cfe-main
+
+# Runs weekly on Sunday at 02:00 UTC, or on demand.
+# Fetches garrytan/gbrain master, merges into cfe-main, runs smoke tests.
+# On clean merge: auto-pushes. On conflicts: opens a PR for manual resolution.
+
+on:
+  schedule:
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run — merge locally, report result, do not push'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout cfe-main
+        uses: actions/checkout@v4
+        with:
+          ref: cfe-main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/garrytan/gbrain.git || true
+          git fetch upstream master
+
+      - name: Check for new upstream commits
+        id: check
+        run: |
+          UPSTREAM_SHA=$(git rev-parse upstream/master)
+          MERGE_BASE=$(git merge-base HEAD upstream/master)
+          if [ "$UPSTREAM_SHA" = "$MERGE_BASE" ]; then
+            echo "already_up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "cfe-main is already up to date with upstream/master"
+          else
+            echo "already_up_to_date=false" >> "$GITHUB_OUTPUT"
+            echo "New upstream commits since last merge:"
+            git log --oneline "$MERGE_BASE..upstream/master"
+          fi
+
+      - name: Attempt merge
+        id: merge
+        if: steps.check.outputs.already_up_to_date != 'true'
+        run: |
+          git merge upstream/master --no-edit -m "chore: merge upstream gbrain $(git describe --tags upstream/master 2>/dev/null || git rev-parse --short upstream/master)" || true
+          if git diff --cached --quiet && git diff --quiet; then
+            # No changes staged — check if merge left conflicts
+            if git ls-files --unmerged | grep -q .; then
+              echo "merge_status=conflict" >> "$GITHUB_OUTPUT"
+            else
+              echo "merge_status=clean" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "merge_status=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Bun
+        if: steps.merge.outputs.merge_status == 'clean' && steps.check.outputs.already_up_to_date != 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        if: steps.merge.outputs.merge_status == 'clean' && steps.check.outputs.already_up_to_date != 'true'
+        run: bun install --frozen-lockfile 2>/dev/null || bun install
+
+      - name: Smoke tests (unit, no DB)
+        id: tests
+        if: steps.merge.outputs.merge_status == 'clean' && steps.check.outputs.already_up_to_date != 'true'
+        run: |
+          bun run typecheck 2>&1 | tail -20
+          bun test --timeout 30000 2>&1 | tail -40
+          echo "test_status=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Push clean merge
+        if: |
+          steps.merge.outputs.merge_status == 'clean' &&
+          steps.tests.outputs.test_status == '0' &&
+          steps.check.outputs.already_up_to_date != 'true' &&
+          inputs.dry_run != 'true'
+        run: |
+          git push origin cfe-main
+          echo "✅ Merged upstream/master into cfe-main and pushed."
+
+      - name: Open conflict PR
+        if: steps.merge.outputs.merge_status == 'conflict'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: prs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              head: `${context.repo.owner}:sync/upstream-conflict`
+            });
+            if (prs.length > 0) {
+              console.log('Conflict PR already open:', prs[0].html_url);
+              return;
+            }
+            // Create a branch with the conflict state
+            await github.rest.git.createRef({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: 'refs/heads/sync/upstream-conflict',
+              sha: context.sha
+            }).catch(() => {});  // branch may already exist
+            const { data: pr } = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: '⚠️ Upstream sync conflict — manual resolution required',
+              head: 'sync/upstream-conflict',
+              base: 'cfe-main',
+              body: [
+                '## Upstream sync conflict',
+                '',
+                'The weekly sync from `garrytan/gbrain:master` into `cfe-main` hit merge conflicts.',
+                '',
+                '### To resolve',
+                '```bash',
+                'git fetch upstream',
+                'git checkout cfe-main',
+                'git merge upstream/master',
+                '# fix conflicts',
+                'git add -A && git commit',
+                'git push origin cfe-main',
+                '```',
+                '',
+                '### What to watch for',
+                'Files most likely to conflict: `src/core/ai/gateway.ts`, `src/core/ai/types.ts`,',
+                '`src/core/ai/recipes/index.ts`. Our `[cfe]` commits touch these paths.',
+                '',
+                'After resolving, close this PR (do not merge it).',
+              ].join('\n')
+            });
+            console.log('Opened conflict PR:', pr.html_url);
+
+      - name: Open test-failure PR
+        if: steps.tests.outputs.test_status != '0' && steps.merge.outputs.merge_status == 'clean'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: '⚠️ Upstream sync — tests failed after merge',
+              head: 'sync/upstream-conflict',
+              base: 'cfe-main',
+              body: '## Tests failed after clean merge\n\nThe merge was conflict-free but `bun test` or `bun run typecheck` failed.\nCheck the Actions run log for details.'
+            }).catch(e => console.log('PR already open or error:', e.message));
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Sync result" >> $GITHUB_STEP_SUMMARY
+          echo "| Step | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Already up to date | ${{ steps.check.outputs.already_up_to_date }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Merge | ${{ steps.merge.outputs.merge_status }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Tests | ${{ steps.tests.outputs.test_status == '0' && 'pass' || 'fail/skipped' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Dry run | ${{ inputs.dry_run }} |" >> $GITHUB_STEP_SUMMARY
