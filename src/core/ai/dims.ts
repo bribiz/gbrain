@@ -141,6 +141,12 @@ export function dimsProviderOptions(
       }
       return undefined;
     }
+    case 'native-google-vertex': {
+      if (modelId.startsWith('gemini-embedding') || modelId === 'text-embedding-004') {
+        return { vertex: { outputDimensionality: dims } };
+      }
+      return undefined;
+    }
     case 'native-anthropic':
       // Anthropic has no embedding model.
       return undefined;

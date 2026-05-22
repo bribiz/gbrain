@@ -26,6 +26,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { listRecipes } from './recipes/index.ts';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { createVertex } from '@ai-sdk/google-vertex';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
@@ -1217,6 +1218,18 @@ function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: AIGatewayCon
         ? (client as any).textEmbeddingModel(modelId)
         : (client as any).embedding(modelId);
     }
+    case 'native-google-vertex': {
+      const project = cfg.env.GOOGLE_CLOUD_PROJECT;
+      const location = cfg.env.GOOGLE_CLOUD_LOCATION ?? 'us-central1';
+      if (!project) throw new AIConfigError(
+        `Google Vertex AI embedding requires GOOGLE_CLOUD_PROJECT.`,
+        recipe.setup_hint,
+      );
+      const client = createVertex({ project, location });
+      return (client as any).textEmbeddingModel
+        ? (client as any).textEmbeddingModel(modelId)
+        : (client as any).embedding(modelId);
+    }
     case 'native-anthropic':
       throw new AIConfigError(
         `Anthropic has no embedding model. Use openai or google for embeddings.`,
@@ -1405,11 +1418,18 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
     : [truncated];
 
   const allEmbeddings: Float32Array[] = [];
+  const batchDelay = embedding?.inter_batch_delay_ms ?? 0;
   let _embedThrew = false;
   try {
-    for (const batch of batches) {
-      const result = await embedSubBatch(batch, model, providerOpts, expected, recipe, modelId, opts);
+    for (let i = 0; i < batches.length; i++) {
+      const result = await embedSubBatch(batches[i], model, providerOpts, expected, recipe, modelId, opts);
       allEmbeddings.push(...result);
+      if (batchDelay > 0) {
+        // Always delay after every batch. batchEmbedContents counts each item
+        // as one quota unit against Google's 100 RPM cap; without a delay the
+        // next batch fires immediately and blows the rate limit.
+        await new Promise<void>(r => setTimeout(r, batchDelay * batches[i].length));
+      }
     }
     return allEmbeddings;
   } catch (err) {
@@ -2130,6 +2150,12 @@ function instantiateExpansion(recipe: Recipe, modelId: string, cfg: AIGatewayCon
       if (!apiKey) throw new AIConfigError(`Google expansion requires GOOGLE_GENERATIVE_AI_API_KEY.`, recipe.setup_hint);
       return createGoogleGenerativeAI({ apiKey }).languageModel(modelId);
     }
+    case 'native-google-vertex': {
+      const project = cfg.env.GOOGLE_CLOUD_PROJECT;
+      const location = cfg.env.GOOGLE_CLOUD_LOCATION ?? 'us-central1';
+      if (!project) throw new AIConfigError(`Google Vertex AI expansion requires GOOGLE_CLOUD_PROJECT.`, recipe.setup_hint);
+      return createVertex({ project, location }).languageModel(modelId);
+    }
     case 'native-anthropic': {
       const apiKey = cfg.env.ANTHROPIC_API_KEY;
       if (!apiKey) throw new AIConfigError(`Anthropic expansion requires ANTHROPIC_API_KEY.`, recipe.setup_hint);
@@ -2501,6 +2527,12 @@ function instantiateChat(recipe: Recipe, modelId: string, cfg: AIGatewayConfig):
       const apiKey = cfg.env.GOOGLE_GENERATIVE_AI_API_KEY;
       if (!apiKey) throw new AIConfigError(`Google chat requires GOOGLE_GENERATIVE_AI_API_KEY.`, recipe.setup_hint);
       return createGoogleGenerativeAI({ apiKey }).languageModel(modelId);
+    }
+    case 'native-google-vertex': {
+      const project = cfg.env.GOOGLE_CLOUD_PROJECT;
+      const location = cfg.env.GOOGLE_CLOUD_LOCATION ?? 'us-central1';
+      if (!project) throw new AIConfigError(`Google Vertex AI chat requires GOOGLE_CLOUD_PROJECT.`, recipe.setup_hint);
+      return createVertex({ project, location }).languageModel(modelId);
     }
     case 'native-anthropic': {
       const apiKey = cfg.env.ANTHROPIC_API_KEY;

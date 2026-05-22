@@ -21,6 +21,7 @@ export type TouchpointKind =
 export type Implementation =
   | 'native-openai'
   | 'native-google'
+  | 'native-google-vertex'
   | 'native-anthropic'
   | 'openai-compatible';
 
@@ -54,6 +55,15 @@ export interface EmbeddingTouchpoint {
    * `max_batch_tokens` is also set.
    */
   safety_factor?: number;
+  /**
+   * Milliseconds to sleep after each sub-batch call. Use for providers
+   * with per-item rate limits (e.g. Google free tier counts each item in
+   * batchEmbedContents as one "request"). Only consulted when
+   * max_batch_tokens is also set (otherwise the single fast-path call
+   * is not repeated in a loop). Set to ceil(batch_size / rate_limit_rpm * 60000)
+   * to stay safely under the quota.
+   */
+  inter_batch_delay_ms?: number;
   /**
    * v0.27.1: when true, at least one model in this recipe accepts image
    * inputs via a multimodal embedding endpoint (e.g. Voyage's
